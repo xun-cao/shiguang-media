@@ -1,35 +1,71 @@
 from pathlib import Path
 import os,re,json,subprocess as sp,hashlib,sqlite3,shutil,urllib.request,sys,traceback
-ROOT=Path(__file__).resolve().parent
-DATA=Path(os.environ.get('SHIGUANG_DATA',str(Path(os.environ['LOCALAPPDATA'])/'ShiguangCommunity')))
+ROOT=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
+def _data_dir():
+    if os.environ.get('SHIGUANG_DATA'):return Path(os.environ['SHIGUANG_DATA'])
+    if os.environ.get('LOCALAPPDATA'):return Path(os.environ['LOCALAPPDATA'])/'ShiguangCommunity'
+    return Path.home()/'.local'/'share'/'ShiguangCommunity'
+DATA=_data_dir()
 DATA.mkdir(exist_ok=True,parents=True)
-INBOX=DATA/'Codex生成'
+
 
 AUDIO='mp3 wav wma m4a flac ogg aac opus aif aiff'.split()
 IMAGE='png webp jpg jpeg bmp gif tif tiff'.split()
 VIDEO='mov mp4 m4v mkv webm avi mxf'.split()
-RULES={
-'音效':{'转场':'转场 呼啸 划过 嗖 whoosh swoosh 滑动 swish','点击':'点击 按钮 键盘 鼠标 click tap 敲击','提示':'提示 消息 叮 铃声 ding pop 通知','冲击':'冲击 爆炸 震撼 impact hit boom 重击','搞笑':'搞笑 尴尬 乌鸦 表情 搞怪 笑声','氛围':'环境 雨声 海浪 风声 脚步 nature ambience','交易':'金币 收银 硬币 钱 cash'},
-'音乐':{'轻快':'轻快 欢快 活力 可爱 happy 俏皮 轻松','舒缓':'温柔 舒缓 钢琴 治愈 piano calm 纯音乐','动感':'动感 鼓点 卡点 节奏 dance beat','情绪':'伤感 悲伤 抒情 走心','大气':'史诗 电影 大气 epic cinematic','国风':'国风 古风 琵琶 古筝'},
-'贴纸':{'促销价格':'价格 到手 优惠 促销 折扣 买二 赠品 秒杀 福利','产品卖点':'即食 小时 肉厚 口感 卖点 品质 海参切面','指示标注':'箭头 手绘圈 划线 指示 标注 重点 圈出 arrow','情绪表情':'问号 疑问 惊讶 表情 震惊 emoji','文字花字':'字幕 花字 标题 文字','装饰':'爱心 星星 光效 彩带 装饰'},
-'视频':{'产品实拍':'实拍 产品 美食 细节 特写','人物口播':'达人 口播 人物','场景空镜':'空镜 工厂 风景 城市 自然','转场':'转场 transition'},
-'图片':{'商品':'商品 包装 产品 白底','资料':'证书 报告 截图 检测','背景':'背景 壁纸 风景'}}
-for d in RULES.values():d['其他']=''
-EXTRA={'开袋':'方便 直接吃 免煮 不用泡','两小时':'加工 锁鲜 捕捞 新鲜 2小时','肉厚':'肉质 刺挺 肥美','口感':'弹嫩 筋道 试吃','买二':'买赠 买2送2 买二送二 送两份','到手':'报价 多少钱 低价 钱','手绘圈':'画圈 圈一下 强调','划线':'下划线 突出 强调','疑问':'质疑 反问 不相信 问号','箭头':'指向 指一下 引导'}
+
+def _valid_rules(data):
+    rules=data.get('rules');syn=data.get('synonyms',{})
+    if not isinstance(rules,dict) or not rules:return False
+    for subs in rules.values():
+        if not isinstance(subs,dict):return False
+        if not all(isinstance(v,str) for v in subs.values()):return False
+    return isinstance(syn,dict) and all(isinstance(v,str) for v in syn.values())
+
+def load_rules():
+    """User rules in DATA/rules.json win; fall back to the bundled rules.json."""
+    for candidate in (DATA/'rules.json',ROOT/'rules.json'):
+        try:
+            data=json.loads(candidate.read_text(encoding='utf-8'))
+            if _valid_rules(data):
+                rules={k:dict(v) for k,v in data['rules'].items()}
+                for subs in rules.values():subs.setdefault('其他','')
+                return rules,dict(data.get('synonyms',{}))
+        except (OSError,ValueError):
+            continue
+    return {'其他':{'其他':''}},{}
+
+def user_rules_path():
+    """Copy the bundled rules into DATA on first use so the user can edit them."""
+    target=DATA/'rules.json'
+    if not target.exists():
+        try:shutil.copyfile(ROOT/'rules.json',target)
+        except OSError:pass
+    return target
+
+RULES,EXTRA=load_rules()
 def ext(p):return p.suffix[1:].lower()
 def run(cmd):
  from PySide6.QtCore import QThread
  import time
  thread=QThread.currentThread()
  if thread.isInterruptionRequested():raise InterruptedError
- with sp.Popen(cmd,stdout=sp.PIPE,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW) as proc:
+ with sp.Popen(cmd,stdout=sp.PIPE,stderr=sp.DEVNULL,creationflags=getattr(sp,'CREATE_NO_WINDOW',0)) as proc:
   deadline=time.monotonic()+18
   while True:
    if thread.isInterruptionRequested() or time.monotonic()>deadline:
     proc.kill();proc.communicate();raise InterruptedError
    try:return proc.communicate(timeout=.12)[0]
    except sp.TimeoutExpired:pass
-def tool(n):return shutil.which(n) or str(Path(os.environ['LOCALAPPDATA'])/'Microsoft/WinGet/Links'/(n+'.exe'))
+def tool(n):
+    exe=n+'.exe' if os.name=='nt' else n
+    for base in (ROOT,Path(sys.executable).resolve().parent):
+        bundled=base/'tools'/exe
+        if bundled.exists():return str(bundled)
+    found=shutil.which(n)
+    if found:return found
+    if os.environ.get('LOCALAPPDATA'):
+        return str(Path(os.environ['LOCALAPPDATA'])/'Microsoft/WinGet/Links'/(n+'.exe'))
+    return n
 def classify(p,dur,alpha):
  e=ext(p);s=' '.join(p.parts[-3:]).lower()
  if e in AUDIO:
@@ -57,7 +93,7 @@ def inspect(p,stamp):
  return dict(path=str(p),stamp=stamp,kind=kind,sub=sub,icon=str(icon),dur=dur,alpha=alpha,size=str(v.get('width',''))+'×'+str(v.get('height','')) if v else '',tags='',fav=False)
 def words(r):
  p=Path(r['path']);k=r['kind'];sub=r['sub'];s=' '.join(p.parts[-3:]).lower()
- return ' '.join([s,k,sub,RULES[k].get(sub,''),r['tags'],'透明' if r['alpha'] else '','动态 动图 动效' if ext(p) in VIDEO+['gif'] else '静态' if ext(p) in IMAGE else '', '生成 codex' if r['gen'] else '',*[v for a,v in EXTRA.items() if a in p.stem]])
+ return ' '.join([s,k,sub,RULES[k].get(sub,''),r['tags'],'透明' if r['alpha'] else '','动态 动图 动效' if ext(p) in VIDEO+['gif'] else '静态' if ext(p) in IMAGE else '',*[v for a,v in EXTRA.items() if a in p.stem]])
 def search(q,r):
  s=words(r);q=q.lower().strip()
  if not q:return 1
