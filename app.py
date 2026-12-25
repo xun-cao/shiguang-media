@@ -24,7 +24,7 @@ class Scan(QThread):
  found=Signal(object);done=Signal(int)
  def run(self):
   bad=0;seen=set()
-  for path,gen in self.sources:
+  for path in self.sources:
    if self.isInterruptionRequested():break
    root=Path(path)
    for p in root.rglob('*') if root.is_dir() else [root]:
@@ -33,8 +33,8 @@ class Scan(QThread):
     seen.add(p)
     try:
      st=p.stat();stamp=str(st.st_mtime_ns)+'-'+str(st.st_size)
-     if self.old.get(str(p))==(stamp,gen):continue
-     r=inspect(p,stamp);r['sourcegen']=r['gen']=gen;self.found.emit(r)
+     if self.old.get(str(p))==stamp:continue
+     r=inspect(p,stamp);self.found.emit(r)
     except Exception as e:bad+=1;print(p,e)
   self.done.emit(bad)
 class Brain(QObject):
@@ -135,11 +135,10 @@ class App(QMainWindow):
   self.db=sqlite3.connect(DATA/'media.db');self.db.executescript('create table if not exists assets(p text primary key,j text);create table if not exists roots(p text primary key,g int);')
   self.rows={p:json.loads(j) for p,j in self.db.execute('select * from assets')}
   self.sources={p:bool(g) for p,g in self.db.execute('select * from roots')}
-  INBOX.mkdir(exist_ok=True);self.sources[str(INBOX)]=True
   self.scope='全部素材';self.current=None;self.worker=None;self.brain=None;self.closing=False;self.pending=0;self.saved=time.monotonic();self.batch=QTimer(self);self.batch.timeout.connect(self.more)
   host=QWidget();self.setCentralWidget(host);main=QHBoxLayout(host);main.setContentsMargins(16,16,16,16);main.setSpacing(16)
   side=QVBoxLayout();main.addLayout(side);title=QLabel('拾光  /  MEDIA');title.setObjectName('brand');side.addWidget(title)
-  self.nav=QListWidget();self.nav.addItems(['全部素材','我的收藏','Codex 生成',*RULES]);self.nav.setCurrentRow(0)
+  self.nav=QListWidget();self.nav.addItems(['全部素材','我的收藏',*RULES]);self.nav.setCurrentRow(0)
   self.tabs=QTabWidget();self.tabs.setFixedWidth(215);side.addWidget(self.tabs)
   self.db.executescript('create table if not exists folders(id integer primary key, name text unique collate nocase);create table if not exists members(id integer,p text,primary key(id,p));')
   self.db.execute('create table if not exists links(dst text,p text,primary key(dst,p))')
@@ -154,7 +153,7 @@ class App(QMainWindow):
   self.recursive=QCheckBox('包含子文件夹');self.recursive.setChecked(False);self.recursive.hide();side.addWidget(self.recursive)
   self.nodes={};self.rebuild_tree()
   self.up=button('↑  上一级',self.go_up);side.addWidget(self.up)
-  side.addWidget(button('打开生成收件箱',lambda:os.startfile(INBOX)));side.addWidget(button('管理导入来源',self.manage));side.addWidget(button('刷新素材库',self.scan))
+  side.addWidget(button('编辑分类规则',self.edit_rules));side.addWidget(button('管理导入来源',self.manage));side.addWidget(button('刷新素材库',self.scan))
   center=QVBoxLayout();main.addLayout(center,1)
   self.q=QLineEdit();self.q.setPlaceholderText('搜索名称、标签或用途，如「强调价格」「转场嗖」');self.q.setClearButtonEnabled(True);self.q.setMinimumWidth(140)
   self.ai=button('本地 AI',self.expand);line(center,self.q,self.ai,button('导入文件',self.files),button('添加目录',self.folder,'primary'))
@@ -170,18 +169,23 @@ class App(QMainWindow):
   self.meta=QLabel();right.addWidget(self.meta)
   right.addWidget(QLabel('分类与标签'));self.kind=QComboBox();self.kind.addItems(RULES.keys());self.category=QComboBox();self.kind.currentTextChanged.connect(self.updatecats);self.updatecats();line(right,self.kind,self.category)
   self.tags=QLineEdit();self.tags.setPlaceholderText('自定标签，空格分隔');right.addWidget(self.tags)
-  self.fav=QCheckBox('加入收藏');self.gen=QCheckBox('Codex 生成');line(right,self.fav,self.gen)
+  self.fav=QCheckBox('加入收藏');line(right,self.fav)
   right.addWidget(button('保存当前素材信息',self.save,'primary'));line(right,button('定位原文件',self.locate),button('复制路径',self.copy))
-  right.addStretch();note=QLabel('单击播放或暂停，Ctrl 多选拖出。\n导入仅记录路径，不移动原文件。\n生成收件箱每 15 秒自动检查。');note.setObjectName('note');right.addWidget(note)
+  right.addStretch();note=QLabel('单击播放或暂停，Ctrl 多选拖出。\n导入仅记录路径，不移动原文件。');note.setObjectName('note');right.addWidget(note)
   self.nav.currentTextChanged.connect(self.scopechange);self.sub.currentTextChanged.connect(self.refresh);self.fmt.currentTextChanged.connect(self.refresh)
   self.delay=QTimer(self);self.delay.setSingleShot(True);self.delay.timeout.connect(self.refresh);self.q.textChanged.connect(lambda:self.delay.start(190))
   g.setContextMenuPolicy(Qt.CustomContextMenu);g.customContextMenuRequested.connect(self.asset_menu);g.again.connect(self.toggle)
   g.currentItemChanged.connect(self.select);g.itemDoubleClicked.connect(self.open_card);QShortcut(QKeySequence('Space'),g,activated=self.toggle)
   self.tabs.currentChanged.connect(self.mode);self.tree.currentItemChanged.connect(self.folder_change);self.recursive.toggled.connect(self.refresh)
   self.tabs.setCurrentIndex(1)
-  initial=next((k for k in self.sources if k not in [str(INBOX),] and k in self.nodes),None)
+  initial=next((k for k in self.sources if k in self.nodes),None)
   if initial:self.tree.setCurrentItem(self.nodes[initial])
-  self.timer=QTimer(self);self.timer.timeout.connect(lambda:self.scan(True));self.timer.start(15000);QTimer.singleShot(10,self.scan);self.setWindowIcon(QIcon(str(ROOT/"logo.ico")))
+  QTimer.singleShot(10,self.scan);self.setWindowIcon(QIcon(str(ROOT/"logo.ico")))
+ def edit_rules(self):
+  path=user_rules_path()
+  if os.name=='nt':os.startfile(path)
+  else:sp.Popen(['xdg-open',str(path)])
+  self.status.setText('分类规则已打开，修改后重启拾光生效：'+str(path))
  def folders(self):
   return {f'v:{i}':n for i,n in self.db.execute('select id,name from folders order by id')}
  def active_folder(self):
@@ -370,7 +374,7 @@ class App(QMainWindow):
      for file in base.iterdir():
       if ext(file) in AUDIO+VIDEO+IMAGE and str(file) not in self.rows and file.is_file():
        kind,sub=classify(file,0,False)
-       self.pending_files[str(file)]=dict(path=str(file),kind=kind,sub=sub,stamp='',icon='',dur=0,alpha=False,size='',tags='',fav=False,gen=file.is_relative_to(INBOX))
+       self.pending_files[str(file)]=dict(path=str(file),kind=kind,sub=sub,stamp='',icon='',dur=0,alpha=False,size='',tags='',fav=False,gen=False)
     except OSError:pass
   if not q.strip() and not self.recursive.isChecked():
    children.extend(str(d) for d in sorted(refdirs) if str(d) not in children)
@@ -379,7 +383,7 @@ class App(QMainWindow):
    match=p in self.linked or (not direct and any(Path(p).is_relative_to(d) for d in refdirs) and (q.strip() or self.recursive.isChecked()))
    if virtual and not match:continue
    if base and not match and not (Path(p).is_relative_to(base) if not direct else Path(p).parent==base):continue
-   if self.scope in RULES and r['kind']!=self.scope or self.scope=='我的收藏' and not r['fav'] or self.scope=='Codex 生成' and not r['gen']:continue
+   if self.scope in RULES and r['kind']!=self.scope or self.scope=='我的收藏' and not r['fav']:continue
    if self.sub.currentIndex()>0 and sub not in (r['sub'],r['kind']):continue
    e=ext(Path(p))
    if fmt=='透明' and not r['alpha'] or fmt=='动态' and e not in VIDEO+['gif'] or fmt=='静态' and (e not in IMAGE or e=='gif') or fmt=='音频' and e not in AUDIO:continue
@@ -408,7 +412,7 @@ class App(QMainWindow):
    self.still.setPixmap(item.icon().pixmap(166,94));self.name.setText(self.name.fontMetrics().elidedText(item.text(),Qt.ElideMiddle,250));self.meta.setText('双击打开文件夹');return
   p=item.data(K);r=self.current=self.rows.get(p) or self.pending_files[p];n=Path(p);e=ext(n)
   self.name.setText(self.name.fontMetrics().elidedText(n.name,Qt.ElideMiddle,270));self.meta.setText(f"{e.upper()}   {r['size']}   {r['dur']:.1f}s   "+('透明通道' if r['alpha'] else ''))
-  self.kind.setCurrentText(r['kind']);self.category.setCurrentText(r['sub']);self.tags.setText(r['tags']);self.fav.setChecked(r['fav']);self.gen.setChecked(r['gen'])
+  self.kind.setCurrentText(r['kind']);self.category.setCurrentText(r['sub']);self.tags.setText(r['tags']);self.fav.setChecked(r['fav'])
   if not n.exists():self.still.setText('原文件已移动或离线');return
   if r["icon"]:self.still.setPixmap(tile(r).scaled(280,208,Qt.KeepAspectRatio,Qt.SmoothTransformation))
   if e in AUDIO+VIDEO+['gif']:
@@ -431,10 +435,9 @@ class App(QMainWindow):
  def add(self,r):
   old=self.rows.get(r['path'])
   if old:
-   for k in ['tags','fav','manual','manualgen']:
+   for k in ['tags','fav','manual']:
     if k in old:r[k]=old[k]
    if old.get('manual'):r.update(kind=old['kind'],sub=old['sub'])
-   if old.get('manualgen'):r['gen']=old['gen']
   self.rows[r['path']]=r;self.db.execute('insert or replace into assets values(?,?)',(r['path'],json.dumps(r)));self.changed=True
   self.pending+=1
   if self.pending>=20 or time.monotonic()-self.saved>=2:
@@ -443,7 +446,7 @@ class App(QMainWindow):
  def save(self):
   r=self.current
   if r:
-   r.update(kind=self.kind.currentText(),sub=self.category.currentText(),tags=self.tags.text(),fav=self.fav.isChecked(),gen=self.gen.isChecked(),manual=True,manualgen=True);self.add(r);self.db.commit();self.refresh();self.status.setText('已保存，原文件未修改')
+   r.update(kind=self.kind.currentText(),sub=self.category.currentText(),tags=self.tags.text(),fav=self.fav.isChecked(),manual=True);self.add(r);self.db.commit();self.refresh();self.status.setText('已保存，原文件未修改')
  def files(self):self.imports(QFileDialog.getOpenFileNames(self,'选择素材')[0])
  def folder(self):
   p=QFileDialog.getExistingDirectory(self,'递归导入文件夹')
@@ -462,8 +465,8 @@ class App(QMainWindow):
     self.tabs.setCurrentIndex(1);self.recursive.setChecked(False);self.tree.setCurrentItem(node);node.setExpanded(True);self.refresh()
   self.scan()
  def manage(self):
-  opts=[p for p in self.sources if p !=str(INBOX)]
-  if not opts:QMessageBox.information(self,'导入来源','暂无外部来源。生成收件箱自动收录。');return
+  opts=list(self.sources)
+  if not opts:QMessageBox.information(self,'导入来源','暂无导入来源。');return
   s,ok=QInputDialog.getItem(self,'移除索引','从素材库移除以下来源（不删除文件）',opts,0,False)
   if not ok:return
   if self.worker and self.worker.isRunning():self.status.setText('正在扫描，请稍后再移除');return
@@ -477,7 +480,7 @@ class App(QMainWindow):
   if self.worker and self.worker.isRunning():
    if not auto:QTimer.singleShot(1200,self.scan)
    return
-  self.changed=False;w=self.worker=Scan(self);w.sources=sorted([(p,g) for p,g in self.sources.items() if not auto or g],key=lambda a:not a[1]);w.old={p:(r['stamp'],r.get('sourcegen',r['gen'])) for p,r in self.rows.items()}
+  self.changed=False;w=self.worker=Scan(self);w.sources=list(self.sources);w.old={p:r['stamp'] for p,r in self.rows.items()}
   if not auto:self.status.setText('正在分析素材…')
   w.found.connect(self.add);w.done.connect(lambda n:self.finish(n,auto));w.start()
  def finish(self,n,auto):
@@ -494,7 +497,7 @@ class App(QMainWindow):
   else:self.status.setText('未接通本地 Ollama 对话模型。仍可使用内置近义词搜索。')
  def closeEvent(self,e):
   if not self.closing:
-   self.closing=True;self.timer.stop();self.delay.stop();self.batch.stop()
+   self.closing=True;self.delay.stop();self.batch.stop()
    if self.worker:self.worker.requestInterruption()
    self.hide();self.player.stop();self.player.setSource(QUrl())
   self.db.commit()
